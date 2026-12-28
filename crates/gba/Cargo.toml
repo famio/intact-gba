@@ -1,0 +1,15 @@
+[package]
+name = "intact-gba"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+description = "A Game Boy Advance emulator core"
+license = "MIT OR Apache-2.0"
+keywords = ["gba", "emulator", "gameboy", "arm7tdmi"]
+categories = ["emulators"]
+rust-version = "1.89"
+readme = "../../README.md"
+
+[dependencies]
+intact-arm = { path = "../arm", version = "0.1.0" }
+intact-state = "0.1.0"

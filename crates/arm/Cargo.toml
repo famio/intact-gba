@@ -1,0 +1,14 @@
+[package]
+name = "intact-arm"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+description = "The ARM7TDMI and ARM946E-S, the CPUs of the Game Boy Advance and the Nintendo DS"
+license = "MIT OR Apache-2.0"
+keywords = ["arm", "arm7tdmi", "arm9", "emulator", "gba"]
+categories = ["emulators"]
+rust-version = "1.89"
+readme = "README.md"
+
+[dependencies]
+intact-state = "0.1.0"
