@@ -1,7 +1,8 @@
 //! Decoding by table. Each opcode is sent to a handler made for the bits that pick its
 //! instruction (ARM bits 27-20 and 7-4, Thumb bits 15-6), with those bits fixed, so the
 //! decoding and the tests of those bits fold away. Opcodes whose index bits differ only where
-//! their instruction does not look share a handler.
+//! their instruction does not look share a handler. In a build that isn't optimised, where nothing
+//! folds away and each handler has all there is, they all share one.
 
 use super::Cpu;
 use crate::bus::Bus;
@@ -11,6 +12,9 @@ pub type ThumbFn<B> = fn(&mut Cpu, &mut B, u16);
 
 /// The index bits an ARM opcode's handler fixes, as `mask << 32 | bits`.
 const fn arm_canon(index: u32) -> u64 {
+    if cfg!(debug_assertions) {
+        return 0;
+    }
     let op = (index >> 4) << 20 | (index & 15) << 4;
     let low = index & 15;
     let keep: u32 = match op >> 25 & 7 {
@@ -37,6 +41,9 @@ const fn arm_canon(index: u32) -> u64 {
 
 /// The opcode bits a Thumb opcode's handler fixes, as `mask << 16 | bits`.
 const fn thumb_canon(index: u32) -> u32 {
+    if cfg!(debug_assertions) {
+        return 0;
+    }
     let op = index << 6;
     let keep: u32 = match op >> 11 {
         0b00011 | 0b01010 | 0b01011 => 0xFE00,

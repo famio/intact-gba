@@ -698,6 +698,10 @@ fn pair<const K: usize, const THEN: usize>(
     i: usize,
     clock: Clock,
 ) {
+    // An unoptimised build would gain nothing from it, and take the compiler several GB more.
+    if RETURNS {
+        return RUNS[K](cx, r, ops, op, i, clock);
+    }
     alone::<K>(cx, r, op);
     if let Some(op) = ops.get(i + 1) {
         run::<THEN>(cx, r, ops, op, i + 1, clock.begin(1))
@@ -739,6 +743,11 @@ fn run<const K: usize>(
         ($left:expr) => {
             return cx.leave(i, clock, $left)
         };
+    }
+    // The end of the match below says it too, but an unoptimised build compiles all of that for
+    // each `K` that gets there.
+    if const { RETURNS && kind_of(K) as u8 == Kind::Step as u8 } {
+        leave!(Left::Step);
     }
     // One more has begun; for those that take more than that, see `take`.
     let mut after = clock.begin(1);

@@ -709,6 +709,10 @@ fn pair<const K: usize, const THEN: usize>(
     word: &Word,
     i: usize,
 ) {
+    // An unoptimised build would gain nothing from it, and take the compiler several GB more.
+    if RETURNS {
+        return RUNS[K](cx, r, system, code, word, i);
+    }
     alone::<K>(cx, r, word, i);
     run::<THEN>(cx, r, system, code, &code[(i + 1) % WORDS], i + 1)
 }
@@ -745,6 +749,11 @@ fn run<const K: usize>(
         ($left:expr) => {
             return cx.leave(i, $left)
         };
+    }
+    // The end of the match below says it too, but an unoptimised build compiles all of that for
+    // each `K` that gets there.
+    if const { RETURNS && kind_of(K) as u8 == ArmKind::Step as u8 } {
+        leave!(Left::Step);
     }
     // Takes the instruction's fetch and `$more` cycles, unless an event may come due before the
     // next one that is timed.

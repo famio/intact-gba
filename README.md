@@ -47,8 +47,16 @@ fn show(_rgba: &[u8], (_width, _height): (usize, usize)) {}
 fn play(_stereo: &[f32]) {} // left and right in turn, 48000 of each a second
 ```
 
-`cargo doc --open` describes the rest of the API. Build with optimization: a debug build is many
-times slower.
+`cargo doc --open` describes the rest of the API.
+
+Build with optimization: a debug build is many times slower. To keep your own program a debug build
+and optimize only its dependencies, put this in its `Cargo.toml`:
+
+```toml
+[profile.dev.package."*"]
+opt-level = 3
+debug-assertions = false
+```
 
 ## What it runs
 
