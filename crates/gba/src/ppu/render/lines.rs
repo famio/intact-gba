@@ -3,6 +3,7 @@
 
 use super::super::{HEIGHT, WIDTH};
 use super::MOSAIC;
+use std::ops::Range;
 
 /// A line has room for a tile that starts or ends outside the picture: its pixel `x` is at
 /// `PAD + x`.
@@ -140,7 +141,26 @@ fn look_up<const N: usize>(pixels: &[u8], places: &[u32], out: &mut [u8]) {
     }
 }
 
-/// Copies `line` from `from` on, which starts over at its end.
+/// The part of `range` where `at`, plus `step` for each one, is within a picture `size` pixels wide
+/// or tall, in 8.8 fixed point.
+#[inline(always)]
+pub fn within(range: Range<i32>, at: i32, step: i32, size: i32) -> Range<i32> {
+    // No steps lead back from further out.
+    let at = at.clamp(-1 << 30, 1 << 30);
+    let end = size << 8;
+    // The first `i` for which `step * i` is `to` or more, for a `step` above 0.
+    let first = |to: i32, step: i32| to.div_euclid(step) + (to.rem_euclid(step) != 0) as i32;
+    let (from, to) = match step {
+        0 if (0..end).contains(&at) => return range,
+        0 => return 0..0,
+        1.. => (first(-at, step), first(end - at, step)),
+        // The same from the other side: above `at - end`, up to `at`.
+        _ => (first(at - end + 1, -step), first(at + 1, -step)),
+    };
+    range.start.max(from)..range.end.min(to)
+}
+
+/// Copies `line` from `from` on, which starts over at its end; at most all of it.
 #[inline(always)]
 fn copy_around<T: Copy>(line: &[T], from: usize, out: &mut [T]) {
     let from = from % line.len();
@@ -347,9 +367,44 @@ impl View<'_> {
     ) {
         let control = self.reg(0x08 + bg * 2) as usize;
         let shift = 7 + (control >> 14) as u32;
-        let wraps = control & 0x2000 != 0;
         let size = 1u32 << shift;
         let ([tx, ty], [pa, pc]) = self.path(bg);
+        let of = (control as u16 & 0xDF0C, self.changes[bg]);
+        if picture.of != of {
+            picture.forget();
+            picture.of = of;
+        }
+        let (mut x0, mut x1) = (x0, x1);
+        if control & 0x2000 == 0 {
+            // It doesn't go on past its edges: clear but for the stretch within them.
+            let size = size as i32;
+            let stretch = within(within(x0 as i32..x1 as i32, tx, pa, size), ty, pc, size);
+            if stretch.is_empty() {
+                out[PAD + x0..PAD + x1].fill(0);
+                return;
+            }
+            let (from, to) = (stretch.start as usize, stretch.end as usize);
+            out[PAD + x0..PAD + from].fill(0);
+            out[PAD + to..PAD + x1].fill(0);
+            (x0, x1) = (from, to);
+        }
+        if picture.made && pc == 0 {
+            // Not rotated: all of one row.
+            let out = &mut out[PAD + x0..PAD + x1];
+            let row = ((ty >> 8) as u32 & (size - 1)) as usize;
+            let row = &picture.pixels[row << shift..][..size as usize];
+            // The narrowest are less than a line.
+            if pa == 0x100 && size >= 256 {
+                let from = (tx >> 8).wrapping_add(x0 as i32) as usize;
+                copy_around(row, from & (size as usize - 1), out);
+                return;
+            }
+            for (out, x) in out.iter_mut().zip(x0 as i32..) {
+                let px = (tx.wrapping_add(pa * x) >> 8) as usize;
+                *out = row[px & (row.len() - 1)];
+            }
+            return;
+        }
         // Where each pixel is in the background, line after line.
         let mut places = [0u32; WIDTH];
         let at = |x: i32| {
@@ -362,11 +417,6 @@ impl View<'_> {
             *place = (py & (size - 1)) << shift | px & (size - 1);
         }
         let out = &mut out[PAD..][..WIDTH];
-        let of = (control as u16 & 0xDF0C, self.changes[bg]);
-        if picture.of != of {
-            picture.forget();
-            picture.of = of;
-        }
         picture.drawn += x1 - x0;
         if !picture.made && picture.drawn > (size * size) as usize / 2 {
             self.make(control, shift, &mut picture.pixels);
@@ -393,12 +443,6 @@ impl View<'_> {
             for (out, place) in out[x0..x1].iter_mut().zip(&places[x0..x1]) {
                 let tile = tiles[*place as u16 as usize] as usize;
                 *out = tiles[tile * 64 + (place >> 16) as usize & 0xFFFF];
-            }
-        }
-        if !wraps {
-            for (out, x) in out[x0..x1].iter_mut().zip(x0 as i32..) {
-                let (px, py) = at(x);
-                *out &= (((px | py) < size) as u8).wrapping_neg();
             }
         }
     }

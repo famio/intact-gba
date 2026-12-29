@@ -26,7 +26,10 @@ const BACKDROP: usize = 5;
 /// What a line needs drawn once and kept while its stretches are drawn.
 #[derive(Clone)]
 pub struct Scratch {
-    row: Row,
+    /// Each background's.
+    rows: [Row; 4],
+    /// Which of them showed at every pixel when last looked at, by bit.
+    full: u8,
     /// The colours of a background that isn't of palette entries.
     colors: [u16; WIDTH],
     kept: Kept,
@@ -50,7 +53,8 @@ const UNSHADED: usize = SHADES;
 impl Scratch {
     pub fn new() -> Box<Self> {
         Box::new(Self {
-            row: [0; _],
+            rows: [[0; _]; 4],
+            full: 0,
             colors: [0; WIDTH],
             kept: Kept::new(),
             objects: Objects::new(),
@@ -111,6 +115,28 @@ const DIRECT: u16 = 1 << 12;
 
 type Pixels = [u16; WIDTH];
 
+/// The backgrounds that show in a stretch of a line.
+struct Shown {
+    /// Those with anything that may show, by bit: 4 for each priority, the first in front.
+    order: u16,
+    /// The last priority with anything that isn't covered.
+    last: usize,
+    /// Whether any pixel may blend with the one under it.
+    blends: bool,
+}
+
+/// Whether any of `row` shows.
+#[inline(always)]
+fn any_shows(row: &[u8]) -> bool {
+    row.chunks(16).any(|some| some.iter().fold(0, |any, pixel| any | pixel) != 0)
+}
+
+/// Whether all of it does.
+#[inline(always)]
+fn all_shows(row: &[u8]) -> bool {
+    row.iter().fold(0xFF, |least, pixel| least.min(*pixel)) != 0
+}
+
 /// The line as laid together so far.
 struct Laid<'a> {
     top: &'a mut Pixels,
@@ -123,15 +149,16 @@ struct Laid<'a> {
 }
 
 impl Laid<'_> {
-    /// Lays a layer over it: of what `pixel` gives, those it says show and where the windows show
-    /// `layer`.
+    /// Lays a layer over it at `x0..x1`: of what `pixel` gives from there on, those it says show
+    /// and where the windows show `layer`.
     #[inline(always)]
     fn over<const UNDER: bool, const WINDOWS: bool>(
         &mut self,
         layer: usize,
+        (x0, x1): (usize, usize),
         pixel: impl Fn(usize) -> (bool, u16),
     ) {
-        let (x0, n) = (self.x0, self.x1 - self.x0);
+        let n = x1 - x0;
         let top = &mut self.top[x0..][..n];
         let under = &mut self.under[x0..][..n];
         let masks = &self.masks[x0..][..n];
@@ -152,7 +179,7 @@ impl Laid<'_> {
         row: &Row,
     ) {
         let row = &row[PAD + self.x0..][..self.x1 - self.x0];
-        self.over::<UNDER, WINDOWS>(bg, |i| (row[i] != 0, row[i] as u16 | tag));
+        self.over::<UNDER, WINDOWS>(bg, (self.x0, self.x1), |i| (row[i] != 0, row[i] as u16 | tag));
     }
 
     fn objects<const UNDER: bool, const WINDOWS: bool>(
@@ -161,11 +188,16 @@ impl Laid<'_> {
         tag: u16,
         objects: &Objects,
     ) {
-        let (from, n) = (OBJECTS + self.x0, self.x1 - self.x0);
+        let stretch = objects.stretch();
+        let (x0, x1) = (self.x0.max(stretch.start), self.x1.min(stretch.end));
+        if x0 >= x1 {
+            return;
+        }
+        let (from, n) = (OBJECTS + x0, x1 - x0);
         let index = &objects.index[from..][..n];
         let priority = &objects.priority[from..][..n];
         let semi = &objects.semi[from..][..n];
-        self.over::<UNDER, WINDOWS>(OBJ, |i| {
+        self.over::<UNDER, WINDOWS>(OBJ, (x0, x1), |i| {
             (
                 (index[i] != 0) & (priority[i] == level),
                 index[i] as u16 | 0x100 | tag | (semi[i] as u16) << SEMI.trailing_zeros(),
@@ -362,13 +394,85 @@ impl Ppu {
                 return self.draw_alone(bg, dispcnt, y, x0, x1);
             }
         }
-        // Only a blend needs to know what is under the top layer.
-        match (effect == 1 || self.scratch.objects.any_semi, windows) {
-            (false, false) => self.compose::<false, false>(dispcnt, y, x0, x1),
-            (false, true) => self.compose::<false, true>(dispcnt, y, x0, x1),
-            (true, false) => self.compose::<true, false>(dispcnt, y, x0, x1),
-            (true, true) => self.compose::<true, true>(dispcnt, y, x0, x1),
+        let mut masks = [0x3F; WIDTH];
+        // The layers the windows show all along the stretch, and whether effects apply there.
+        let mut everywhere = 0x3F;
+        if windows {
+            let window = &self.scratch.objects.window[OBJECTS..];
+            window_masks(&self.regs, window, dispcnt, y, x0, x1, &mut masks);
+            everywhere = masks[x0..x1].iter().fold(0x3F, |all, mask| all & mask);
         }
+        let shown = self.show_backgrounds(dispcnt, y, x0, x1, everywhere);
+        match (shown.blends, everywhere != 0x3F) {
+            (false, false) => self.compose::<false, false>(dispcnt, y, x0, x1, &shown, &masks),
+            (false, true) => self.compose::<false, true>(dispcnt, y, x0, x1, &shown, &masks),
+            (true, false) => self.compose::<true, false>(dispcnt, y, x0, x1, &shown, &masks),
+            (true, true) => self.compose::<true, true>(dispcnt, y, x0, x1, &shown, &masks),
+        }
+    }
+
+    /// Works out the `rows` of the backgrounds that show in `x0..x1`, where the windows let the
+    /// layers of `everywhere` show at every pixel.
+    fn show_backgrounds(
+        &mut self,
+        dispcnt: u16,
+        y: usize,
+        x0: usize,
+        x1: usize,
+        everywhere: u8,
+    ) -> Shown {
+        let bldcnt = self.reg(BLDCNT);
+        // The first targets of a blend.
+        let targets = if bldcnt >> 6 & 3 == 1 { bldcnt as u8 & 0x3F } else { 0 };
+        let changes = self.last_changes(dispcnt);
+        let view =
+            View { regs: &self.regs, vram: &self.vram, affine: &self.affine, changes: &changes };
+        let scratch = &mut *self.scratch;
+        let objects = &scratch.objects;
+        // The backdrop has only itself under it.
+        let backdrop = targets >> BACKDROP != 0 && bldcnt >> (8 + BACKDROP) & 1 != 0;
+        let mut shown = Shown {
+            order: 0,
+            last: 3,
+            blends: objects.any_semi
+                || backdrop
+                || objects.levels != 0 && targets & 1 << OBJ != 0,
+        };
+        let mut left = 0u16;
+        for (bg, on) in shown_layers(dispcnt).into_iter().enumerate() {
+            left |= (on as u16) << bg << (view.reg(0x08 + bg * 2) & 3) * 4;
+        }
+        while left != 0 {
+            let layer = left & left.wrapping_neg();
+            left ^= layer;
+            let at = layer.trailing_zeros() as usize;
+            let (level, bg) = (at / 4, at % 4);
+            let row = &mut scratch.rows[bg];
+            view.draw(bg, dispcnt, y, (x0, x1), row, &mut scratch.colors, &mut scratch.kept);
+            let row = &row[PAD + x0..PAD + x1];
+            if targets & 1 << bg != 0 {
+                // One that is clear leaves nothing to blend.
+                if any_shows(row) {
+                    shown.order |= layer;
+                    shown.blends = true;
+                }
+                continue;
+            }
+            shown.order |= layer;
+            // Looking takes time, too: only with more behind, and only at one that covered it all
+            // when last looked at or, to find those that have come to, on every eighth line.
+            let look = left != 0 && (scratch.full & 1 << bg != 0 || y % 8 == 0);
+            if look && everywhere & 1 << bg != 0 {
+                if all_shows(row) {
+                    // Nothing behind it shows, nor blends with what does.
+                    scratch.full |= 1 << bg;
+                    shown.last = level;
+                    return shown;
+                }
+                scratch.full &= !(1 << bg);
+            }
+        }
+        shown
     }
 
     /// `draw` of background `bg` with nothing before it but the backdrop, whose colour is that of
@@ -389,9 +493,9 @@ impl Ppu {
         {
             return;
         }
-        let (row, colors) = (&mut scratch.row, &mut scratch.colors);
+        let (row, colors) = (&mut scratch.rows[bg], &mut scratch.colors);
         view.draw(bg, dispcnt, y, (x0, x1), row, colors, &mut scratch.kept);
-        let row = &scratch.row[PAD + x0..PAD + x1];
+        let row = &scratch.rows[bg][PAD + x0..PAD + x1];
         // Eight at a time, from one word.
         let (rows, rest) = row.as_chunks::<8>();
         let (outs, out_rest) = out.as_chunks_mut::<8>();
@@ -404,12 +508,16 @@ impl Ppu {
         }
     }
 
+    /// Lays the backgrounds of `shown`, worked out before, and the objects over one another and
+    /// gives them their colours.
     fn compose<const BLEND: bool, const WINDOWS: bool>(
         &mut self,
         dispcnt: u16,
         y: usize,
         x0: usize,
         x1: usize,
+        shown: &Shown,
+        masks: &[u8; WIDTH],
     ) {
         let bldcnt = self.reg(BLDCNT);
         let effect = bldcnt >> 6 & 3;
@@ -418,11 +526,6 @@ impl Ppu {
         if shades {
             self.shade_palette(effect, evy);
         }
-        let mut masks = [0x3F; WIDTH];
-        if WINDOWS {
-            let window = &self.scratch.objects.window[OBJECTS..];
-            window_masks(&self.regs, window, dispcnt, y, x0, x1, &mut masks);
-        }
         // Whether a layer is a first target matters only where there is an effect to make.
         let tag = |layer: usize| {
             (if effect != 0 && bldcnt >> layer & 1 != 0 { FIRST } else { 0 })
@@ -430,25 +533,21 @@ impl Ppu {
         };
         let mut top = [tag(BACKDROP); WIDTH];
         let mut under = top;
-        let mut laid = Laid { top: &mut top, under: &mut under, masks: &masks, x0, x1 };
-        let changes = self.last_changes(dispcnt);
-        let view =
-            View { regs: &self.regs, vram: &self.vram, affine: &self.affine, changes: &changes };
+        let mut laid = Laid { top: &mut top, under: &mut under, masks, x0, x1 };
+        let alpha = self.reg(BLDALPHA);
         let scratch = &mut *self.scratch;
-        let layers = shown_layers(dispcnt);
-        let direct = View::has_colors(dispcnt & 7) && layers[2];
+        let direct = View::has_colors(dispcnt & 7) && shown_layers(dispcnt)[2];
         // By priority, and within one, objects over backgrounds over higher-numbered ones.
-        for level in (0..4u8).rev() {
-            for bg in (0..4).rev() {
-                if !layers[bg] || view.reg(0x08 + bg * 2) & 3 != level as u16 {
-                    continue;
-                }
-                view.draw(bg, dispcnt, y, (x0, x1), &mut scratch.row, &mut scratch.colors, &mut scratch.kept);
+        for level in (0..=shown.last).rev() {
+            let mut left = shown.order >> level * 4 & 15;
+            while left != 0 {
+                let bg = left.ilog2() as usize;
+                left &= !(1 << bg);
                 let tag = tag(bg) | if direct { DIRECT } else { 0 };
-                laid.background::<BLEND, WINDOWS>(bg, tag, &scratch.row);
+                laid.background::<BLEND, WINDOWS>(bg, tag, &scratch.rows[bg]);
             }
             if scratch.objects.levels & 1 << level != 0 {
-                laid.objects::<BLEND, WINDOWS>(level, tag(OBJ), &scratch.objects);
+                laid.objects::<BLEND, WINDOWS>(level as u8, tag(OBJ), &scratch.objects);
             }
         }
         if WINDOWS && shades {
@@ -495,20 +594,27 @@ impl Ppu {
         if any == 0 {
             return;
         }
+        // From the first eight with one that blends to the last.
+        let eights = blends.chunks(8).map(|eight| eight.iter().fold(0, |any, blend| any | blend));
+        let blending = |any: u32| any != 0;
+        let from = eights.clone().position(blending).unwrap_or(0) * 8;
+        let to = (eights.clone().rposition(blending).unwrap_or(0) * 8 + 8).min(n);
+        let (blends, under) = (&blends[from..to], &under[from..to]);
+        let out = &mut out[from..to];
         let mut behind = [[0; 4]; WIDTH];
-        let behind = &mut behind[..n];
+        let behind = &mut behind[..to - from];
         scratch.look_up(behind, under, ENTRY);
         if direct {
-            for ((behind, under), &color) in behind.iter_mut().zip(under).zip(&scratch.colors[x0..])
+            for ((behind, under), &color) in
+                behind.iter_mut().zip(under).zip(&scratch.colors[x0 + from..])
             {
                 if under & DIRECT != 0 {
                     *behind = rgba(color);
                 }
             }
         }
-        let alpha = view.reg(BLDALPHA);
         let coefficients = [alpha, alpha >> 8].map(|e| (e & 31).min(16) as u32);
-        for i in 0..n {
+        for i in 0..to - from {
             let own = u32::from_le_bytes(out[i]);
             let blended = blend(own, u32::from_le_bytes(behind[i]), coefficients);
             out[i] = (blended & blends[i] | own & !blends[i]).to_le_bytes();
@@ -557,8 +663,8 @@ impl Ppu {
             add((objects.priority[at] as u16, 0, OBJ));
         }
         for bg in (0..4).filter(|&bg| layers[bg] && mask & 1 << bg != 0) {
-            view.draw(bg, dispcnt, y, (x, x + 1), &mut scratch.row, &mut scratch.colors, &mut scratch.kept);
-            if scratch.row[PAD + x] != 0 {
+            view.draw(bg, dispcnt, y, (x, x + 1), &mut scratch.rows[bg], &mut scratch.colors, &mut scratch.kept);
+            if scratch.rows[bg][PAD + x] != 0 {
                 add((view.reg(0x08 + bg * 2) & 3, 1 + bg, bg));
             }
         }

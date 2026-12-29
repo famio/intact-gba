@@ -2,7 +2,8 @@
 //! shows there and how it goes among the backgrounds.
 
 use super::super::{Ppu, WIDTH, fetch};
-use super::lines::{row4, row8};
+use super::lines::{row4, row8, within};
+use std::ops::Range;
 
 /// A line has room for an object that starts or ends outside the picture, at most 128 pixels
 /// wide: its pixel `x` is at `PAD + x`.
@@ -80,6 +81,12 @@ impl Objects {
     /// Forgets `tops` and `heights`, which OAM may no longer match.
     pub fn forget_rows(&mut self) {
         self.rows_for = None;
+    }
+
+    /// The stretch of the picture any may be in.
+    pub fn stretch(&self) -> Range<usize> {
+        let on_screen = |at: usize| at.clamp(PAD, PAD + WIDTH) - PAD;
+        on_screen(self.dirty.0)..on_screen(self.dirty.1)
     }
 
     fn clear(&mut self) {
@@ -415,9 +422,12 @@ impl Ppu {
             };
             let objects = &mut self.scratch.objects;
             objects.mosaics |= mosaic && !kind.window;
-            // The object's line, as its box has it.
+            let n = read as usize;
+            // The object's line, as its box has it, and the stretch of that worked out: all of it
+            // unless the object is scaled.
             let mut pixels = [0u8; 128];
-            let mut inside = [true; 128];
+            let mut inside = [!affine; 128];
+            let mut stretch = 0..n;
             if affine {
                 let group = (a1 >> 9 & 31) * 32;
                 let p = |i: usize| {
@@ -427,9 +437,27 @@ impl Ppu {
                 let (cx, cy) = (-box_w / 2, line - box_h / 2);
                 let u = p(0) * cx + p(1) * cy + (width / 2 << 8);
                 let v = p(2) * cx + p(3) * cy + (height / 2 << 8);
-                let size = (width as u32, height as u32);
-                let row = &mut pixels[..box_w as usize];
-                turned(&tiles, &self.vram, (u, v), (p(0), p(2)), size, row, &mut inside);
+                // Much of a box is outside the picture there: only what is in it, and on the
+                // screen.
+                let shown = (-left).max(0)..read.min(WIDTH as i32 - left);
+                let shown = within(within(shown, u, p(0), width), v, p(2), height);
+                if shown.is_empty() {
+                    // A mosaic takes what is outside for clear pixels, below.
+                    if !mosaic {
+                        continue;
+                    }
+                } else {
+                    stretch = shown.start as usize..shown.end as usize;
+                    inside[stretch.clone()].fill(true);
+                    turned(
+                        &tiles,
+                        &self.vram,
+                        (u + p(0) * shown.start, v + p(2) * shown.start),
+                        (p(0), p(2)),
+                        width as usize,
+                        &mut pixels[stretch.clone()],
+                    );
+                }
             } else {
                 let ty = if a1 & 0x2000 != 0 { height - 1 - line } else { line } as usize;
                 let hflip = a1 & 0x1000 != 0;
@@ -440,7 +468,6 @@ impl Ppu {
                 }
             }
             let at = (PAD as i32 + left) as usize;
-            let n = read as usize;
             if objects.mosaics && !kind.window || mosaic {
                 let on_screen = (-left).max(0) as usize..n.min((WIDTH as i32 - left) as usize);
                 if on_screen.is_empty() {
@@ -468,9 +495,10 @@ impl Ppu {
                 if cut {
                     inside[n..box_w as usize].fill(false);
                 }
-                let eights = n.div_ceil(8);
-                let pixels = &pixels.as_chunks::<8>().0[..eights];
-                let inside = &inside.as_chunks::<8>().0[..eights];
+                let eights = stretch.start / 8..stretch.end.div_ceil(8);
+                let at = at + eights.start * 8;
+                let pixels = &pixels.as_chunks::<8>().0[eights.clone()];
+                let inside = &inside.as_chunks::<8>().0[eights];
                 if affine || cut {
                     objects.lay::<true>(at, pixels, inside, kind);
                 } else {
@@ -484,20 +512,32 @@ impl Ppu {
     }
 }
 
-/// A line of a scaled or rotated object, from `(u, v)` in its picture of `width` by `height` on by
-/// `(du, dv)` a pixel, in 8.8 fixed point; and which of its pixels are inside that.
+/// A line of a scaled or rotated object, from `(u, v)` in its picture, `width` pixels wide, on by
+/// `(du, dv)` a pixel, in 8.8 fixed point; all of it inside that.
 #[inline(always)]
 fn turned(
     tiles: &Tiles,
     vram: &[u8; 0x1_8000],
     (u, v): (i32, i32),
     (du, dv): (i32, i32),
-    (width, height): (u32, u32),
+    width: usize,
     out: &mut [u8],
-    inside: &mut [bool; 128],
 ) {
+    if dv == 0 {
+        // Not rotated: all of one row, which is as one of an unscaled object.
+        let ty = (v >> 8) as usize;
+        let mut row = [[0; 8]; 8];
+        for (column, eight) in row[..width / 8].iter_mut().enumerate() {
+            *eight = tiles.eight(vram, column, ty, false);
+        }
+        let row = row.as_flattened();
+        let row: &[u8; 64] = row.try_into().unwrap();
+        for (out, i) in out.iter_mut().zip(0..) {
+            *out = row[(u + du * i >> 8) as usize % 64];
+        }
+        return;
+    }
     let n = out.len();
-    let inside = &mut inside[..n];
     let mut places = [0u32; 128];
     let places = &mut places[..n];
     let (first, row) = (tiles.first as u32, tiles.row as u32);
@@ -505,25 +545,24 @@ fn turned(
     for i in 0..n {
         let tx = (u + du * i as i32 >> 8) as u32;
         let ty = (v + dv * i as i32 >> 8) as u32;
-        inside[i] = tx < width && ty < height;
         let block = (ty >> 3).wrapping_mul(row).wrapping_add(tx >> 3 << wide);
         let tile = first.wrapping_add(block) & 0x3FF;
         // In nibbles.
         places[i] = (tile << 6) + (((ty & 7) << 3 | tx & 7) << wide);
     }
     if tiles.colors256 {
-        for i in 0..n {
-            let at = 0x1_0000 + (places[i] >> 1) as usize;
-            out[i] = if inside[i] { vram.get(at).copied().unwrap_or(0) } else { 0 };
+        for (out, place) in out.iter_mut().zip(places) {
+            let at = 0x1_0000 + (*place >> 1) as usize;
+            *out = vram.get(at).copied().unwrap_or(0);
         }
     } else {
-        for i in 0..n {
-            let byte = vram[0x1_0000 + (places[i] >> 1 & 0x7FFF) as usize];
-            out[i] = byte >> (places[i] & 1) * 4 & 15;
-        }
         let bank = tiles.bank as u8;
-        for (out, inside) in out.iter_mut().zip(inside) {
-            *out = if *inside && *out != 0 { *out | bank } else { 0 };
+        for (out, place) in out.iter_mut().zip(places) {
+            let byte = vram[0x1_0000 + (*place >> 1 & 0x7FFF) as usize];
+            *out = byte >> (*place & 1) * 4 & 15;
+        }
+        for out in out {
+            *out = if *out != 0 { *out | bank } else { 0 };
         }
     }
 }
