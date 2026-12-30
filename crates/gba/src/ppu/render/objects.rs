@@ -583,3 +583,39 @@ fn turned(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_have_every_line_of_a_box_and_no_other() {
+        // Lines by shape (square, wide, tall) and size.
+        let lines = [[8, 16, 32, 64], [8, 8, 16, 32], [16, 32, 32, 64]];
+        // Every shape, size, mode and scaling, each with a few first lines.
+        for (kind, top) in (0..256).flat_map(|kind| [0, 1, 100, 159, 200, 255].map(|top| (kind, top))) {
+            let [shape, size, mode, scaling] = [kind >> 6, kind >> 4 & 3, kind >> 2 & 3, kind & 3];
+            let mut oam = [0; 0x400];
+            // Those not looked at are hidden.
+            oam.chunks_exact_mut(8).for_each(|object| object[1] = 2);
+            let number = kind % 128;
+            oam[number * 8..][..4].copy_from_slice(&[
+                top as u8,
+                (shape << 6 | mode << 2 | scaling) as u8,
+                0,
+                (size << 6) as u8,
+            ]);
+            let tall = match (shape, mode, scaling) {
+                (3, ..) | (_, 3, _) | (.., 2) => 0,
+                (.., 3) => lines[shape][size] * 2,
+                _ => lines[shape][size],
+            };
+            let rows = Rows::new(&oam);
+            for y in 0..256 {
+                // The lines go on from 255 to 0.
+                let on = (0..tall).any(|line| (top + line) % 256 == y);
+                assert_eq!(rows.on_line(y), (on as u128) << number, "{kind:#x} from {top}, line {y}");
+            }
+        }
+    }
+}
