@@ -9,9 +9,11 @@
 //! here, the finer picture takes the console's dot. That doesn't find a change that shows only in
 //! the dots in between: those are then of VRAM as it was left.
 
+use std::cell::OnceCell;
+
 use super::super::{BLANK, HEIGHT, Ppu, WIDTH};
 use super::lines::{Kept, PAD, Row, View};
-use super::objects::{NONE, SIZES, Tiles};
+use super::objects::{NONE, Rows, SIZES, Tiles};
 use super::{
     BACKDROP, BLDALPHA, BLDCNT, BLDY, DIRECT, ENTRY, FIRST, MOSAIC, OBJ, SECOND, SEMI, blend, pick,
     rgba, rgba_word, shade, shown_layers, window_masks,
@@ -364,7 +366,8 @@ impl Drawn {
         }
         let mut objects = Vec::new();
         if dispcnt & 0x1000 != 0 {
-            for (object, mosaic) in Object::on_line(line, oam, turned, y) {
+            let rows = turned.rows.get_or_init(|| Rows::new(oam));
+            for (object, mosaic) in Object::on_line(line, oam, rows, y) {
                 // Held over from dot to dot across objects, mosaic is left as the console has it.
                 if mosaic && line.reg(MOSAIC) >> 8 != 0 {
                     return None;
@@ -582,42 +585,14 @@ struct Turned {
     /// Whether any object is scaled or rotated. Most games never have one, and then there is nothing
     /// to do for a line.
     any: bool,
-    /// The objects that may be on each line, a bit each by number.
-    on_lines: [Numbers; HEIGHT],
-}
-
-#[derive(Clone, Copy)]
-struct Numbers(u128);
-
-impl Numbers {
-    fn numbers(self) -> impl Iterator<Item = usize> {
-        let mut left = self.0;
-        std::iter::from_fn(move || {
-            let next = (left != 0).then_some(left.trailing_zeros() as usize);
-            left &= left.wrapping_sub(1);
-            next
-        })
-    }
+    /// Worked out for the first line that asks: a game may change OAM from line to line.
+    rows: OnceCell<Rows>,
 }
 
 impl Turned {
     fn new(oam: &[u8; 0x400]) -> Self {
         let any = oam.chunks_exact(8).any(|object| object[1] & 1 != 0);
-        let mut on_lines = [Numbers(0); HEIGHT];
-        for (number, object) in oam.as_chunks::<8>().0.iter().enumerate() {
-            let [a0, a1] = [object[1], object[3]].map(usize::from);
-            // Hidden, or of no shape there is.
-            if a0 & 3 == 2 || a0 >> 6 == 3 {
-                continue;
-            }
-            let height = (SIZES[a0 >> 6][a1 >> 6].1 as usize) << (a0 & 3 == 3) as u32;
-            for line in 0..height {
-                if let Some(on_line) = on_lines.get_mut((object[0] as usize + line) & 0xFF) {
-                    on_line.0 |= 1 << number;
-                }
-            }
-        }
-        Self { any, on_lines }
+        Self { any, rows: OnceCell::new() }
     }
 }
 
@@ -626,12 +601,18 @@ impl Object {
     fn on_line(
         line: &Line,
         oam: &[u8; 0x400],
-        shown: &Turned,
+        rows: &Rows,
         y: usize,
     ) -> impl Iterator<Item = (Self, bool)> {
         let dispcnt = line.regs[0];
         let attribute = |at: usize| u16::from_le_bytes([oam[at], oam[at + 1]]) as usize;
-        shown.on_lines[y].numbers().filter_map(move |number| {
+        let mut left = rows.on_line(y);
+        let numbers = std::iter::from_fn(move || {
+            let number = (left != 0).then_some(left.trailing_zeros() as usize);
+            left &= left.wrapping_sub(1);
+            number
+        });
+        numbers.filter_map(move |number| {
             let [a0, a1, a2] = [0, 2, 4].map(|at| attribute(number * 8 + at));
             let (affine, double) = (a0 & 0x100 != 0, a0 & 0x200 != 0);
             let mode = a0 >> 10 & 3;
@@ -1023,28 +1004,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn no_object_on_a_line_is_left_out() {
-        let mut random = Random(0x1234_5678);
-        for mode in [0, 3] {
-            let mut ppu = Ppu::new();
-            ppu.write_reg(0x00, 0x1000 | mode, 0);
-            for _ in 0..50 {
-                let oam: [u8; 0x400] = std::array::from_fn(|_| random.below(256) as u8);
-                let line = Line { regs: ppu.regs, affine: ppu.affine, palette: 0, oam: 0 };
-                let turned = Turned::new(&oam);
-                let all = Turned { any: true, on_lines: [Numbers(!0); HEIGHT] };
-                for y in 0..HEIGHT {
-                    let on = |shown| -> Vec<_> {
-                        let objects = Object::on_line(&line, &oam, shown, y);
-                        objects.map(|(object, mosaic)| (object.words(), mosaic)).collect()
-                    };
-                    assert_eq!(on(&turned), on(&all), "line {y}");
-                }
-            }
-        }
-    }
-
     const FRAME: u64 = 280_896;
 
     /// Draws a frame, `line` giving each its registers before it starts.
@@ -1421,6 +1380,29 @@ mod tests {
         frame(&mut ppu, 2, |ppu, _, now| ppu.write_reg(0x20, 0x100, now));
         assert!(ppu.fine_scene(3).is_none());
         assert!(ppu.fine_frame(3, &mut Vec::new()));
+    }
+
+    #[test]
+    fn the_words_of_a_scenes_dots_have_each_layer_colour_and_mask() {
+        let mut random = Random(0x1234_5678);
+        for shown in 0..64 {
+            let on = |bit: usize| shown >> bit & 1 != 0;
+            let (layers, affine) = ([0, 1, 2, 3].map(on), [false, false, on(4), on(5)]);
+            let mut row = || std::array::from_fn(|_| random.below(256) as u8);
+            let mut plain: [[u8; WIDTH]; 4] = std::array::from_fn(|_| row());
+            let masks = [row(), row()];
+            for bg in (0..4).filter(|&bg| !layers[bg] || affine[bg]) {
+                plain[bg] = [0; WIDTH];
+            }
+            let colors = std::array::from_fn(|_| random.below(0x8000) as u16);
+            let (places, objects) = ([None; 2], Vec::new());
+            let drawn = Drawn { layers, affine, places, plain, colors, direct: true, masks, objects };
+            for (x, dot) in drawn.dots().into_iter().enumerate() {
+                let pixels = u32::from_le_bytes(plain.map(|row| row[x]));
+                let masks = u16::from_le_bytes(masks.map(|row| row[x]));
+                assert_eq!(dot, [pixels, halves(colors[x], masks)], "dot {x} of {shown:06b}");
+            }
+        }
     }
 
     #[test]

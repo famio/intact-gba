@@ -32,11 +32,16 @@ pub struct Objects {
     dirty: (usize, usize),
     /// The line they were worked out for.
     found_for: Option<u16>,
-    /// Each object's first line and the lines its box covers (0 when it is not drawn), as of
-    /// the OAM write count `rows_for`.
+    /// As of the OAM write count `rows_for`.
+    rows: Rows,
+    rows_for: Option<u64>,
+}
+
+/// Each object's first line and the lines its box covers, 0 when it is not drawn.
+#[derive(Clone)]
+pub struct Rows {
     tops: [u8; 128],
     heights: [u8; 128],
-    rows_for: Option<u64>,
 }
 
 // Object sizes by shape and size, in pixels.
@@ -45,6 +50,43 @@ pub const SIZES: [[(i32, i32); 4]; 3] = [
     [(16, 8), (32, 8), (32, 16), (64, 32)],
     [(8, 16), (8, 32), (16, 32), (32, 64)],
 ];
+
+impl Rows {
+    pub fn new(oam: &[u8; 0x400]) -> Self {
+        let mut rows = Self { tops: [0; 128], heights: [0; 128] };
+        for index in 0..128 {
+            let a0 = u16::from_le_bytes([oam[index * 8], oam[index * 8 + 1]]);
+            let a1 = oam[index * 8 + 3] >> 6;
+            let (affine, double) = (a0 & 0x100 != 0, a0 & 0x200 != 0);
+            let shape = a0 >> 14;
+            let shown = (affine || !double) && a0 >> 10 & 3 != 3 && shape != 3;
+            let height = if shown {
+                SIZES[shape as usize][a1 as usize].1 << (affine && double) as u32
+            } else {
+                0
+            };
+            // Boxes are at most 128 lines tall.
+            rows.tops[index] = a0 as u8;
+            rows.heights[index] = height as u8;
+        }
+        rows
+    }
+
+    /// Which objects' boxes reach line `y`, by bit.
+    pub fn on_line(&self, y: usize) -> u128 {
+        let mut hit = [0u8; 128];
+        for ((hit, top), height) in hit.iter_mut().zip(&self.tops).zip(&self.heights) {
+            *hit = ((y as u8).wrapping_sub(*top) < *height) as u8;
+        }
+        let mut bits = 0;
+        for (i, eight) in hit.as_chunks::<8>().0.iter().enumerate() {
+            // Gathers the low bit of each byte in the top one.
+            let gathered = u64::from_le_bytes(*eight).wrapping_mul(0x0102_0408_1020_4080) >> 56;
+            bits |= (gathered as u128) << (i * 8);
+        }
+        bits
+    }
+}
 
 /// How an object goes among the others.
 #[derive(Clone, Copy)]
@@ -67,8 +109,7 @@ impl Objects {
             levels: 0,
             dirty: (0, 0),
             found_for: None,
-            tops: [0; 128],
-            heights: [0; 128],
+            rows: Rows { tops: [0; 128], heights: [0; 128] },
             rows_for: None,
         }
     }
@@ -78,7 +119,7 @@ impl Objects {
         self.found_for = None;
     }
 
-    /// Forgets `tops` and `heights`, which OAM may no longer match.
+    /// Forgets `rows`, which OAM may no longer match.
     pub fn forget_rows(&mut self) {
         self.rows_for = None;
     }
@@ -117,17 +158,7 @@ impl Objects {
 
     /// Which objects' boxes reach line `y`, by bit.
     pub fn on_line(&self, y: usize) -> u128 {
-        let mut hit = [0u8; 128];
-        for ((hit, top), height) in hit.iter_mut().zip(&self.tops).zip(&self.heights) {
-            *hit = ((y as u8).wrapping_sub(*top) < *height) as u8;
-        }
-        let mut bits = 0;
-        for (i, eight) in hit.as_chunks::<8>().0.iter().enumerate() {
-            // Gathers the low bit of each byte in the top one.
-            let gathered = u64::from_le_bytes(*eight).wrapping_mul(0x0102_0408_1020_4080) >> 56;
-            bits |= (gathered as u128) << (i * 8);
-        }
-        bits
+        self.rows.on_line(y)
     }
 
     /// Lays an object's pixels from `at` on over those before it. A lower number shows over a
@@ -304,35 +335,21 @@ impl Tiles {
 }
 
 impl Ppu {
-    /// Works out `tops` and `heights` again where OAM has changed since.
+    /// Works out `rows` again where OAM has changed since.
     pub(in super::super) fn find_object_rows(&mut self) {
         let objects = &mut self.scratch.objects;
         if objects.rows_for == Some(self.changes.last_to_oam()) {
             return;
         }
         objects.rows_for = Some(self.changes.last_to_oam());
-        for index in 0..128 {
-            let a0 = u16::from_le_bytes([self.oam[index * 8], self.oam[index * 8 + 1]]);
-            let a1 = self.oam[index * 8 + 3] >> 6;
-            let (affine, double) = (a0 & 0x100 != 0, a0 & 0x200 != 0);
-            let shape = a0 >> 14;
-            let shown = (affine || !double) && a0 >> 10 & 3 != 3 && shape != 3;
-            let height = if shown {
-                SIZES[shape as usize][a1 as usize].1 << (affine && double) as u32
-            } else {
-                0
-            };
-            // Boxes are at most 128 lines tall.
-            objects.tops[index] = a0 as u8;
-            objects.heights[index] = height as u8;
-        }
+        objects.rows = Rows::new(&self.oam);
     }
 
     /// The width of object `index`'s box and whether it is scaled, when that reaches line `y`;
     /// the rows have to be found.
     pub(in super::super) fn object_on_line(&self, index: usize, y: usize) -> Option<(usize, bool)> {
         let objects = &self.scratch.objects;
-        if (y as u8).wrapping_sub(objects.tops[index]) >= objects.heights[index] {
+        if (y as u8).wrapping_sub(objects.rows.tops[index]) >= objects.rows.heights[index] {
             return None;
         }
         let at = index * 8;
