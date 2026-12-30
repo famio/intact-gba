@@ -4,14 +4,14 @@ version = 4
 
 [[package]]
 name = "intact-arm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "intact-state",
 ]
 
 [[package]]
 name = "intact-gba"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "intact-arm",
  "intact-state",
