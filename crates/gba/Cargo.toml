@@ -11,5 +11,5 @@ rust-version = "1.89"
 readme = "../../README.md"
 
 [dependencies]
-intact-arm = { path = "../arm", version = "0.1.1" }
+intact-arm = { path = "../arm", version = "0.1.2" }
 intact-state = "0.1.0"
