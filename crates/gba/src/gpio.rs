@@ -293,6 +293,45 @@ mod tests {
     }
 
     #[test]
+    fn a_game_that_pulses_its_motor_rumbles_for_the_share_it_runs() {
+        const CODE: [u32; 14] = [
+            0xE3A0_0302, // mov r0, #0x08000000
+            0xE280_00C4, // add r0, #0xC4
+            0xE3A0_100B, // mov r1, #0xB
+            0xE1C0_10B2, // strh r1, [r0, #2]
+            0xE3A0_2003, // mov r2, #3
+            0xE1C0_10B0, // on: strh r1, [r0]
+            0xE3A0_3010, // mov r3, #0x10
+            0xE253_3001, // subs r3, #1
+            0x1AFF_FFFD, // bne the subs
+            0xE1C0_20B0, // strh r2, [r0]
+            0xE3A0_3030, // mov r3, #0x30
+            0xE253_3001, // subs r3, #1
+            0x1AFF_FFFD, // bne the subs
+            0xEAFF_FFF6, // b on
+        ];
+        let mut game = rom(b"V49J");
+        game.resize(0x200, 0);
+        game[..4].copy_from_slice(&0xEA00_003Eu32.to_le_bytes()); // b 0x100
+        for (to, word) in game[0x100..].chunks_mut(4).zip(CODE) {
+            to.copy_from_slice(&word.to_le_bytes());
+        }
+        let mut gba = crate::Gba::new(game.clone(), None, 48_000);
+        for frame in 0..5 {
+            gba.run_frame();
+            assert!((0.2..0.3).contains(&gba.rumble()), "{} in frame {frame}", gba.rumble());
+        }
+        let mut state = vec![];
+        gba.save_state(&mut state);
+        let mut copy = crate::Gba::new(game, None, 48_000);
+        copy.load_state(&state).unwrap();
+        assert_eq!(copy.rumble(), 0.0);
+        gba.run_frame();
+        copy.run_frame();
+        assert_eq!(copy.rumble(), gba.rumble());
+    }
+
+    #[test]
     fn the_gyro_keeps_the_clock_out_of_its_pins() {
         let mut gpio = Gpio::new(Wiring::GyroAndRumble);
         read_gyro(&mut gpio);

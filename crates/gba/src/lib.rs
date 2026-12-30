@@ -401,7 +401,8 @@ impl Gba {
     }
 
     /// How much of the last frame the motor ran, from 0 to 1. Games switch a cartridge's on and
-    /// off, over a frame or two, to make it weaker.
+    /// off, over a frame or two, to make it weaker. 0 for a cartridge's after a state is loaded,
+    /// until a frame has run.
     pub fn rumble(&self) -> f32 {
         if self.system.player.rumbling() { 1.0 } else { self.system.motor.share }
     }

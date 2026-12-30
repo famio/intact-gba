@@ -483,6 +483,7 @@ impl System {
     pub fn started_up(&mut self, lines: u64, into: u64) {
         let line_start = lines * ppu::CYCLES_PER_LINE;
         self.now = line_start + into;
+        self.motor = Motor { frame: self.now, since: self.now, ..Motor::default() };
         self.ppu.started_up((lines % ppu::LINES as u64) as u16, line_start);
         self.schedule(PPU, line_start + ppu::HBLANK_CYCLE);
         self.apu.started_up(self.now);

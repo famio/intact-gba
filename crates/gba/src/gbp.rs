@@ -152,7 +152,8 @@ impl Player {
     }
 
     pub fn rumbling(&self) -> bool {
-        self.rumble
+        // A state from when more games sat in a Player may have it on.
+        self.plugged && self.rumble
     }
 }
 
@@ -351,6 +352,15 @@ mod tests {
         }
         assert!(!gba.rumbling());
         assert_eq!(word(&gba, 8), 0x3000_0003);
+    }
+
+    #[test]
+    fn a_motor_left_on_by_a_state_is_off_out_of_a_player() {
+        let mut player = plugged();
+        player.rumble = true;
+        assert!(player.rumbling());
+        player.plugged = false;
+        assert!(!player.rumbling());
     }
 
     #[test]
