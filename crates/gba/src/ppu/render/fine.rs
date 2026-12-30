@@ -250,20 +250,41 @@ fn places(lines: &[Line], bg: usize) -> Vec<Option<(Place, Place)>> {
         .collect()
 }
 
+/// How much each of a run of lines counts towards line `at` of the parabola nearest to all of them:
+/// by how long the run is, and by `at`.
+static WEIGHTS: [[[f64; EASED]; EASED]; EASED + 1] = {
+    let mut table = [[[0.0; EASED]; EASED]; EASED + 1];
+    let mut len = 4;
+    while len <= EASED {
+        // By polynomials that have nothing to do with each other over these lines: 1, the way from
+        // the middle, and the square of that less its mean.
+        let count = len as f64;
+        let middle = (count - 1.0) / 2.0;
+        let mean = (count * count - 1.0) / 12.0;
+        let bends = count * mean * (count * count - 4.0) / 15.0;
+        let mut at = 0;
+        while at < len {
+            let own = at as f64 - middle;
+            let mut n = 0;
+            while n < len {
+                let way = n as f64 - middle;
+                let bent = (own * own - mean) * (way * way - mean);
+                table[len][at][n] = 1.0 / count + own * way / (count * mean) + bent / bends;
+                n += 1;
+            }
+            at += 1;
+        }
+        len += 1;
+    }
+    table
+};
+
 /// Place `at` of `lines` as the parabola nearest to all of them has it, if the console's rounding
 /// can have made it what it is.
 fn eased(lines: &[Place], at: usize) -> Option<Place> {
     let own = lines[at];
-    // By polynomials that have nothing to do with each other over these lines: 1, the way from the
-    // middle, and the square of that less its mean.
-    let count = lines.len() as f64;
-    let way = |n: usize| n as f64 - (count - 1.0) / 2.0;
-    let mean = (count * count - 1.0) / 12.0;
-    let bent = |n: usize| way(n) * way(n) - mean;
-    let bends = count * mean * (count * count - 4.0) / 15.0;
     let mut sum = [0.0; 4];
-    for (n, line) in lines.iter().enumerate() {
-        let weight = 1.0 / count + way(at) * way(n) / (count * mean) + bent(at) * bent(n) / bends;
+    for (line, weight) in lines.iter().zip(&WEIGHTS[lines.len()][at]) {
         // Told from its own, which keeps the numbers small.
         let off = line.map(own, |line, own| line - own);
         for (sum, off) in sum.iter_mut().zip([off.from, off.step].as_flattened()) {
@@ -317,7 +338,7 @@ impl Drawn {
         line: &Line,
         y: usize,
         places: [Option<(Place, Place)>; 2],
-        (oam, turned): (&[u8; 0x400], bool),
+        (oam, turned): (&[u8; 0x400], &Turned),
         vram: &[u8; 0x1_8000],
         kept: &mut Kept,
     ) -> Option<Self> {
@@ -338,12 +359,12 @@ impl Drawn {
             places[n].filter(|place| !plain(place))
         });
         let affine = [false, false, places[0].is_some(), places[1].is_some()];
-        if affine == [false; 4] && !turned {
+        if affine == [false; 4] && !turned.any {
             return None;
         }
         let mut objects = Vec::new();
         if dispcnt & 0x1000 != 0 {
-            for (object, mosaic) in Object::on_line(line, oam, y) {
+            for (object, mosaic) in Object::on_line(line, oam, turned, y) {
                 // Held over from dot to dot across objects, mosaic is left as the console has it.
                 if mosaic && line.reg(MOSAIC) >> 8 != 0 {
                     return None;
@@ -376,6 +397,28 @@ impl Drawn {
             }
         }
         Some(drawn)
+    }
+
+    /// The line's words for `FineScene::dots`.
+    fn dots(&self) -> [[u32; 2]; WIDTH] {
+        // Simple loops, one after the other, each of which the compiler makes go many dots at once.
+        let (mut pixels, mut others) = ([0; WIDTH], [0; WIDTH]);
+        for (bg, row) in self.plain.iter().enumerate() {
+            if self.layers[bg] && !self.affine[bg] {
+                for (pixels, pixel) in pixels.iter_mut().zip(row) {
+                    *pixels |= (*pixel as u32) << (bg * 8);
+                }
+            }
+        }
+        for x in 0..WIDTH {
+            let [outside, inside] = [0, 1].map(|n| self.masks[n][x] as u32);
+            others[x] = self.colors[x] as u32 | outside << 16 | inside << 24;
+        }
+        let mut dots = [[0; 2]; WIDTH];
+        for x in 0..WIDTH {
+            dots[x] = [pixels[x], others[x]];
+        }
+        dots
     }
 
     /// Where BG2 or BG3 is looked up for the finer line `sub` of `scale`; for one of 1, as the
@@ -534,12 +577,61 @@ fn evy(line: &Line) -> u32 {
     (line.reg(BLDY) & 31).min(16) as u32
 }
 
+/// What is known of an OAM before any line.
+struct Turned {
+    /// Whether any object is scaled or rotated. Most games never have one, and then there is nothing
+    /// to do for a line.
+    any: bool,
+    /// The objects that may be on each line, a bit each by number.
+    on_lines: [Numbers; HEIGHT],
+}
+
+#[derive(Clone, Copy)]
+struct Numbers(u128);
+
+impl Numbers {
+    fn numbers(self) -> impl Iterator<Item = usize> {
+        let mut left = self.0;
+        std::iter::from_fn(move || {
+            let next = (left != 0).then_some(left.trailing_zeros() as usize);
+            left &= left.wrapping_sub(1);
+            next
+        })
+    }
+}
+
+impl Turned {
+    fn new(oam: &[u8; 0x400]) -> Self {
+        let any = oam.chunks_exact(8).any(|object| object[1] & 1 != 0);
+        let mut on_lines = [Numbers(0); HEIGHT];
+        for (number, object) in oam.as_chunks::<8>().0.iter().enumerate() {
+            let [a0, a1] = [object[1], object[3]].map(usize::from);
+            // Hidden, or of no shape there is.
+            if a0 & 3 == 2 || a0 >> 6 == 3 {
+                continue;
+            }
+            let height = (SIZES[a0 >> 6][a1 >> 6].1 as usize) << (a0 & 3 == 3) as u32;
+            for line in 0..height {
+                if let Some(on_line) = on_lines.get_mut((object[0] as usize + line) & 0xFF) {
+                    on_line.0 |= 1 << number;
+                }
+            }
+        }
+        Self { any, on_lines }
+    }
+}
+
 impl Object {
     /// The objects of `oam` whose boxes reach line `y`, by number.
-    fn on_line(line: &Line, oam: &[u8; 0x400], y: usize) -> impl Iterator<Item = (Self, bool)> {
+    fn on_line(
+        line: &Line,
+        oam: &[u8; 0x400],
+        shown: &Turned,
+        y: usize,
+    ) -> impl Iterator<Item = (Self, bool)> {
         let dispcnt = line.regs[0];
         let attribute = |at: usize| u16::from_le_bytes([oam[at], oam[at + 1]]) as usize;
-        (0..128).filter_map(move |number| {
+        shown.on_lines[y].numbers().filter_map(move |number| {
             let [a0, a1, a2] = [0, 2, 4].map(|at| attribute(number * 8 + at));
             let (affine, double) = (a0 & 0x100 != 0, a0 & 0x200 != 0);
             let mode = a0 >> 10 & 3;
@@ -746,8 +838,9 @@ impl Object {
 impl Place {
     fn words(self) -> [u32; 8] {
         let mut words = [0; 8];
-        for (words, value) in words.chunks_exact_mut(2).zip([self.from, self.step].concat()) {
-            words.copy_from_slice(&[(value >> 16) as u32, value as u32 & 0xFFFF]);
+        let values = [self.from, self.step];
+        for (words, value) in words.as_chunks_mut().0.iter_mut().zip(values.as_flattened()) {
+            *words = [(value >> 16) as u32, *value as u32 & 0xFFFF];
         }
         words
     }
@@ -806,13 +899,11 @@ impl Ppu {
             }
             let any = |bg: usize| source.lines[ys.clone()].iter().any(|line| line.affine(bg));
             let places = [2, 3].map(|bg| if any(bg) { places(&source.lines, bg) } else { Vec::new() });
-            // Most games never have one, and then there is nothing to do for a line.
-            let turned = |oam: &[u8; 0x400]| oam.chunks_exact(8).any(|object| object[1] & 1 != 0);
-            let turned: Vec<_> = source.oams.iter().map(|(_, oam)| turned(oam)).collect();
+            let turned: Vec<_> = source.oams.iter().map(|(_, oam)| Turned::new(oam)).collect();
             for y in ys {
                 let line = &source.lines[y];
                 let places = [0, 1].map(|n| places[n].get(y).copied().flatten());
-                let oam = (&source.oams[line.oam].1, turned[line.oam]);
+                let oam = (&source.oams[line.oam].1, &turned[line.oam]);
                 each(y, n, line, Drawn::new(line, y, places, oam, &self.vram, &mut kept));
             }
         }
@@ -863,8 +954,14 @@ impl Ppu {
     pub(crate) fn fine_scene(&self, scale: usize) -> Option<FineScene> {
         assert!((1..=MOST_FINE).contains(&scale), "{scale} dots for each");
         let sources = self.fine.as_ref()?.sources();
-        let mut scene = FineScene { scale, ..Default::default() };
-        scene.lines.resize(HEIGHT * FineScene::LINE, 0);
+        // With room for every line, so that none is moved to a larger one on the way.
+        let mut scene = FineScene {
+            scale,
+            lines: vec![0; HEIGHT * FineScene::LINE],
+            dots: Vec::with_capacity(HEIGHT * WIDTH * 2),
+            places: Vec::with_capacity(HEIGHT * (scale + 1) * 16),
+            ..Default::default()
+        };
         let mut drawn_lines = 0;
         self.each_line(|y, n, line, drawn| {
             let Some(drawn) = drawn else { return };
@@ -885,11 +982,7 @@ impl Ppu {
                 halves(line.reg(0x0C), line.reg(0x0E)),
             ];
             scene.lines[y * FineScene::LINE..][..FineScene::LINE].copy_from_slice(&words);
-            for x in 0..WIDTH {
-                scene.dots.push(u32::from_le_bytes(drawn.plain.each_ref().map(|row| row[x])));
-                let masks = drawn.masks.each_ref().map(|masks| masks[x]);
-                scene.dots.push(halves(drawn.colors[x], u16::from_le_bytes(masks)));
-            }
+            scene.dots.extend_from_slice(drawn.dots().as_flattened());
             for (sub, scale) in [(0, 1)].into_iter().chain((0..scale).map(|sub| (sub, scale))) {
                 for bg in [2, 3] {
                     let place = drawn.place(line, bg, sub, scale).unwrap_or_default();
@@ -927,6 +1020,28 @@ mod tests {
 
         fn below(&mut self, end: u32) -> u32 {
             (self.next() >> 4) % end
+        }
+    }
+
+    #[test]
+    fn no_object_on_a_line_is_left_out() {
+        let mut random = Random(0x1234_5678);
+        for mode in [0, 3] {
+            let mut ppu = Ppu::new();
+            ppu.write_reg(0x00, 0x1000 | mode, 0);
+            for _ in 0..50 {
+                let oam: [u8; 0x400] = std::array::from_fn(|_| random.below(256) as u8);
+                let line = Line { regs: ppu.regs, affine: ppu.affine, palette: 0, oam: 0 };
+                let turned = Turned::new(&oam);
+                let all = Turned { any: true, on_lines: [Numbers(!0); HEIGHT] };
+                for y in 0..HEIGHT {
+                    let on = |shown| -> Vec<_> {
+                        let objects = Object::on_line(&line, &oam, shown, y);
+                        objects.map(|(object, mosaic)| (object.words(), mosaic)).collect()
+                    };
+                    assert_eq!(on(&turned), on(&all), "line {y}");
+                }
+            }
         }
     }
 
