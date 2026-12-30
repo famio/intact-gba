@@ -41,7 +41,8 @@ impl Wiring {
         match rom.get(0xAC..0xAF) {
             Some(b"U3I" | b"U32" | b"U33") => Self::ClockAndLight,
             Some(b"RZW") => Self::GyroAndRumble,
-            // GBATEK doesn't say how Drill Dozer drives its motor; WarioWare's pin is assumed.
+            // GBATEK doesn't say how Drill Dozer drives its motor: by WarioWare's pin, as the game
+            // itself shows.
             Some(b"V49") => Self::Rumble,
             _ => Self::Clock,
         }

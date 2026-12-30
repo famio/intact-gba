@@ -9,10 +9,11 @@
 //!
 //! What GBATEK leaves open is guessed here:
 //! - The Player looks at the picture for its logo; there is no copy of it here. So only the games
-//!   GBATEK names as using the rumble see the Player, and they see the directions held from
-//!   when the game starts (after a BIOS dump's intro) until they first answer on the port, a
-//!   button is pressed past the first `GRACE` frames, or `LOOKING` frames have gone: long
-//!   enough for the logo at boot, short of the menus.
+//!   GBATEK names as using the rumble see the Player, but for the one whose cartridge has a
+//!   motor of its own, and they see the directions held from when the game starts (after a BIOS
+//!   dump's intro) until they first answer on the port, a button is pressed past the first
+//!   `GRACE` frames, or `LOOKING` frames have gone: long enough for the logo at boot, short of
+//!   the menus.
 //! - When in the frame the Player clocks: here at the start of line 0, every frame the game
 //!   has the port ready, the word arriving at once.
 //! - What it does with an answer it doesn't expect: starts over from "NI".
@@ -20,10 +21,11 @@
 use crate::sio;
 
 /// The games GBATEK names, by the first three letters of the game code: Super Mario Advance 4,
-/// Mario & Luigi: Superstar Saga, Pokémon Pinball: Ruby & Sapphire, Drill Dozer, Summon Night
-/// Craft Sword Monogatari: Hajimari no Ishi. GBATEK's two Shikakui Atama wo Maruku Suru Advance
-/// titles are left out until their codes are known.
-const GAMES: [&[u8; 3]; 5] = [b"AX4", b"A88", b"BPP", b"V49", b"B3C"];
+/// Mario & Luigi: Superstar Saga, Pokémon Pinball: Ruby & Sapphire, Summon Night Craft Sword
+/// Monogatari: Hajimari no Ishi. GBATEK's Drill Dozer is left out, as in a Player it leaves its
+/// cartridge's own motor still, which it runs in finer steps than a pad's. So are GBATEK's two
+/// Shikakui Atama wo Maruku Suru Advance titles until their codes are known.
+const GAMES: [&[u8; 3]; 4] = [b"AX4", b"A88", b"BPP", b"B3C"];
 
 /// Frames from the game's start that the Player may be showing its logo's answer.
 const LOOKING: u32 = 300;

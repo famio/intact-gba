@@ -167,7 +167,7 @@ pub struct Hardware {
     pub tilt: bool,
     /// Reads [`Sensors::turn`].
     pub turn: bool,
-    /// Has a motor: see [`Gba::rumbling`].
+    /// Has a motor: see [`Gba::rumble`].
     pub rumble: bool,
     /// Scans the cards given to [`Gba::insert_card`].
     pub cards: bool,
@@ -394,9 +394,16 @@ impl Gba {
         self.system.listener.listening() && !self.system.listener.starts_cart()
     }
 
-    /// Whether the cartridge's motor runs, or the Game Boy Player's pad's.
+    /// Whether the cartridge's motor runs right now, or the Game Boy Player's pad's. Games switch
+    /// a cartridge's on and off within a frame: see [`Gba::rumble`].
     pub fn rumbling(&self) -> bool {
         self.system.cart.gpio.rumbling() || self.system.player.rumbling()
+    }
+
+    /// How much of the last frame the motor ran, from 0 to 1. Games switch a cartridge's on and
+    /// off, over a frame or two, to make it weaker.
+    pub fn rumble(&self) -> f32 {
+        if self.system.player.rumbling() { 1.0 } else { self.system.motor.share }
     }
 
     /// The same console and cartridge just powered on, with nothing saved and no button held. What
@@ -597,6 +604,7 @@ impl Gba {
         self.system.set_limit(u64::MAX);
         if stop == Stop::Frame {
             self.system.frame_done = false;
+            self.system.motor_frame();
             // One that ends late, after a long transfer, has some of the next in it.
             self.system.ppu.catch_up(self.system.now);
             // And equal consoles have equal states.

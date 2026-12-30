@@ -182,6 +182,7 @@ pub struct System {
     keycnt: u16,
     /// The Game Boy Player the console sits in, for the games that use one.
     pub player: crate::gbp::Player,
+    pub motor: Motor,
     /// Internal memory control at 0x04000800, repeated every 64 KiB; kept, not acted on.
     memcnt: u32,
     /// Counts of events run, and of the CPU's writes and of its reads that change something or
@@ -260,7 +261,7 @@ crate::state::snapshot!(System {
     io: Box<[u8; 0x400]>,
     listener: crate::listen::Listener,
     player: crate::gbp::Player,
-} skip { refilled, next, next_event, frame_done, bios, code_lines, moving, code_changed, waits, keys, held, dma_running, floated, events, touches, dirty, masked, card_due, shown, limit, stopped, wired, paused, dma_paused, dma_ended, owed, defer_dma });
+} skip { refilled, next, next_event, frame_done, bios, code_lines, moving, code_changed, waits, keys, held, dma_running, floated, events, touches, dirty, masked, card_due, shown, limit, stopped, wired, paused, dma_paused, dma_ended, owed, defer_dma, motor });
 
 impl LoopState {
     /// Whether it is the same but for how many events and writes there have been.
@@ -268,6 +269,18 @@ impl LoopState {
         let Self { events, touches, .. } = other;
         *other == Self { events: *events, touches: *touches, ..self.clone() }
     }
+}
+
+/// How long the cartridge's motor runs in each frame.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Motor {
+    /// When the frame started, and when the motor last switched in it, or the frame's start.
+    frame: u64,
+    since: u64,
+    /// How many of the frame's cycles before then it ran.
+    ran: u64,
+    /// How much of the frame before it ran, from 0 to 1.
+    pub share: f32,
 }
 
 impl System {
@@ -315,6 +328,7 @@ impl System {
             held: 0x3FF,
             keycnt: 0,
             player,
+            motor: Motor::default(),
             memcnt: 0x0D00_0020,
             events: 0,
             touches: 0,
@@ -402,6 +416,29 @@ impl System {
         self.keys = self.shown_keys();
         self.apu.restart_output();
         self.ppu.loaded();
+        self.motor = Motor { frame: self.now, since: self.now, ..Motor::default() };
+    }
+
+    /// Writes to the cartridge's ROM, where its port may switch its motor.
+    fn cart_write(&mut self, addr: u32, value: u16) {
+        let ran = self.cart.gpio.rumbling();
+        self.cart.write_rom16(addr, value);
+        if self.cart.gpio.rumbling() != ran {
+            if ran {
+                self.motor.ran += self.now - self.motor.since;
+            }
+            self.motor.since = self.now;
+        }
+    }
+
+    /// At a frame's end, works out how much of it the cartridge's motor ran.
+    pub fn motor_frame(&mut self) {
+        let motor = &mut self.motor;
+        if self.cart.gpio.rumbling() {
+            motor.ran += self.now - motor.since;
+        }
+        let share = motor.ran as f32 / (self.now - motor.frame).max(1) as f32;
+        *motor = Motor { frame: self.now, since: self.now, ran: 0, share };
     }
 
     /// Takes over what the host has set on another: the sound's rate and the sensors.
@@ -1914,7 +1951,7 @@ impl System {
                 self.ppu.write_oam(addr as usize, value, self.now);
             }
             0x8..=0xD if self.cart.is_eeprom(addr) => self.cart.eeprom_write(value),
-            0x8..=0xD => self.cart.write_rom16(addr, value),
+            0x8..=0xD => self.cart_write(addr, value),
             0xE | 0xF => self.sram_write(addr, (value >> ((addr & 1) * 8)) as u8),
             _ => {}
         }
@@ -1936,9 +1973,7 @@ impl System {
                 }
             }
             0x7 => {}
-            0x8..=0xD => self
-                .cart
-                .write_rom16(addr, (value as u16) << ((addr & 1) * 8)),
+            0x8..=0xD => self.cart_write(addr, (value as u16) << ((addr & 1) * 8)),
             0xE | 0xF => self.sram_write(addr, value),
             _ => {}
         }
@@ -2784,6 +2819,33 @@ mod tests {
         let waited = system.now - start;
         let frame = ppu::CYCLES_PER_LINE * ppu::LINES as u64;
         assert!((frame..2 * frame).contains(&waited), "{waited}");
+    }
+
+    #[test]
+    fn a_motor_switched_within_a_frame_runs_for_its_share_of_it() {
+        let mut rom = vec![0; 0x200];
+        rom[0xAC..0xB0].copy_from_slice(b"V49J");
+        let mut system = System::new(Cart::new(rom.into()), crate::bios::image());
+        // The pins do nothing until the port drives them.
+        system.write_half(0x0800_00C4, 0xB);
+        system.now += 1000;
+        system.motor_frame();
+        assert_eq!(system.motor.share, 0.0);
+        system.write_half(0x0800_00C6, 0xB);
+        let mut frame = |switches: &[(u64, u16)]| {
+            let start = system.now;
+            for &(at, pins) in switches {
+                system.now = start + at;
+                system.write_half(0x0800_00C4, pins);
+            }
+            system.now = start + 1000;
+            system.motor_frame();
+            system.motor.share
+        };
+        assert_eq!(frame(&[]), 1.0);
+        assert_eq!(frame(&[(250, 3)]), 0.25);
+        assert_eq!(frame(&[(100, 0xB), (200, 3), (300, 0xB), (500, 3)]), 0.3);
+        assert_eq!(frame(&[(900, 0xB)]), 0.1);
     }
 
     #[test]
